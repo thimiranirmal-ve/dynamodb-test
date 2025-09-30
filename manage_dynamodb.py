@@ -3,8 +3,9 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
-from typing import List, Optional
+import random
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Tuple
 
 import boto3
 from botocore.exceptions import ClientError
@@ -135,6 +136,487 @@ def ensure_pitr_enabled(dynamodb_client, table_name: str, timeout_seconds: int =
     raise TimeoutError(f"Timed out enabling PITR on table '{table_name}'")
 
 
+def random_iso_between(start_iso: str, end_iso: str) -> str:
+    start_dt = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
+    end_dt = datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
+    delta = end_dt - start_dt
+    rnd = random.random()
+    ts = start_dt + timedelta(seconds=rnd * delta.total_seconds())
+    return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")[:-4] + "Z"
+
+
+def seed_data(
+    dynamodb_client,
+    table_name: str,
+    num_tenants: int,
+    users_per_tenant: int,
+    convs_per_user: int,
+    messages_per_conv: int,
+    start_iso: str,
+    end_iso: str,
+    title_prefix: str,
+) -> None:
+    print(
+        {
+            "seeding": {
+                "tenants": num_tenants,
+                "users_per_tenant": users_per_tenant,
+                "convs_per_user": convs_per_user,
+                "messages_per_conv": messages_per_conv,
+            }
+        }
+    )
+    for t_idx in range(1, num_tenants + 1):
+        tenant_id = f"t{t_idx}"
+        for u_idx in range(1, users_per_tenant + 1):
+            user_id = f"u{u_idx}"
+            for c_idx in range(1, convs_per_user + 1):
+                # Make conversation id unique per user to avoid collisions within a tenant
+                conv_id = f"{user_id}-c{c_idx}"
+                created_at = random_iso_between(start_iso, end_iso)
+                # META
+                try:
+                    insert_meta(
+                        dynamodb_client,
+                        table_name=table_name,
+                        tenant_id=tenant_id,
+                        conversation_id=conv_id,
+                        creator_user_id=user_id,
+                        title=f"{title_prefix} {tenant_id}-{user_id}-{conv_id}",
+                        status="open",
+                        archived=0,
+                        force=False,
+                        created_at_iso=created_at,
+                    )
+                except ClientError as e:
+                    err = e.response.get("Error", {})
+                    if err.get("Code") != "ConditionalCheckFailedException":
+                        raise
+                # messages
+                for m_idx in range(messages_per_conv):
+                    msg_time = random_iso_between(start_iso, end_iso)
+                    insert_message(
+                        dynamodb_client,
+                        table_name=table_name,
+                        tenant_id=tenant_id,
+                        conversation_id=conv_id,
+                        author_user_id=user_id,
+                        role="user" if m_idx % 2 == 0 else "assistant",
+                        content_text=f"Msg {m_idx} from {tenant_id}/{user_id}/{conv_id}",
+                        created_at_iso=msg_time,
+                    )
+
+
+def bench_read_dataset(
+    dynamodb_client,
+    table_name: str,
+    num_tenants: int,
+    users_per_tenant: int,
+    convs_per_user: int,
+    start_iso: str,
+    end_iso: str,
+    iterations: int,
+    out_path: str,
+    plots_dir: str,
+) -> None:
+    import statistics
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    def run_and_collect(fn, iters: int) -> list:
+        vals = []
+        for _ in range(iters):
+            t0 = millis()
+            fn()
+            vals.append(millis() - t0)
+        return vals
+
+    # Sampling helpers
+    def sample_tenant() -> str:
+        return f"t{random.randint(1, num_tenants)}"
+
+    def sample_user() -> str:
+        return f"u{random.randint(1, users_per_tenant)}"
+
+    def sample_conv_for_user(user_id: str) -> str:
+        # Conversations were seeded as "<user>-c<idx>"
+        return f"{user_id}-c{random.randint(1, convs_per_user)}"
+
+    # Define callable ops selecting random keys each run
+    def op_get_messages():
+        tenant = sample_tenant()
+        user = sample_user()
+        conv = sample_conv_for_user(user)
+        query_messages(dynamodb_client, table_name, tenant, conv, limit=None, scan_forward=True)
+
+    def op_get_last():
+        tenant = sample_tenant()
+        user = sample_user()
+        conv = sample_conv_for_user(user)
+        query_messages(dynamodb_client, table_name, tenant, conv, limit=10, scan_forward=False)
+
+    def op_get_paged():
+        tenant = sample_tenant()
+        user = sample_user()
+        conv = sample_conv_for_user(user)
+        query_messages(dynamodb_client, table_name, tenant, conv, limit=10, scan_forward=True)
+
+    def op_list_by_user():
+        tenant = sample_tenant()
+        user = sample_user()
+        list_conversations_by_user_with_timing(
+            dynamodb_client, table_name, tenant, user, start_iso, end_iso
+        )
+
+    def op_list_by_tenant():
+        tenant = sample_tenant()
+        list_conversations_by_tenant_with_timing(
+            dynamodb_client, table_name, tenant, start_iso, end_iso
+        )
+
+    def op_filter_conversations():
+        filter_conversations_with_timing(
+            dynamodb_client, table_name, tenant_id=sample_tenant(), status="open", archived=0, contains_title=None, limit=50
+        )
+
+    ops = {
+        "get_messages": op_get_messages,
+        "get_last": op_get_last,
+        "get_paged": op_get_paged,
+        "list_by_user": op_list_by_user,
+        "list_by_tenant": op_list_by_tenant,
+        "filter_conversations": op_filter_conversations,
+    }
+
+    results = {name: run_and_collect(fn, iterations) for name, fn in ops.items()}
+
+    # Write markdown and save plots
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    os.makedirs(plots_dir, exist_ok=True)
+
+    def statline(arr: list) -> Tuple[int, float, float, int, int]:
+        p50 = statistics.median(arr)
+        avg = round(sum(arr) / len(arr), 2)
+        p95 = sorted(arr)[max(0, int(len(arr) * 0.95) - 1)]
+        return min(arr), p50, avg, p95, max(arr)
+
+    lines = []
+    lines.append("## Read Ops Benchmark on Seeded Dataset (20 runs/op)\n")
+    lines.append("")
+    lines.append("| Operation | min (ms) | p50 (ms) | avg (ms) | p95 (ms) | max (ms) |")
+    lines.append("|---|---:|---:|---:|---:|---:|")
+    for op, arr in results.items():
+        mn, p50, avg, p95, mx = statline(arr)
+        lines.append(f"| {op} | {mn} | {p50} | {avg} | {p95} | {mx} |")
+        # Plot
+        plt.figure(figsize=(6, 3))
+        plt.plot(arr, marker='o', linestyle='-')
+        plt.title(f"{op} (ms)")
+        plt.xlabel("run")
+        plt.ylabel("ms")
+        plot_path = os.path.join(plots_dir, f"{op}.png")
+        plt.tight_layout()
+        plt.savefig(plot_path)
+        plt.close()
+        lines.append(f"![]({plot_path})")
+
+    lines.append("")
+    lines.append("### Raw runs (ms)")
+    for op, arr in results.items():
+        lines.append("")
+        lines.append(f"#### {op}")
+        lines.append("")
+        lines.append("Runs: " + ", ".join(str(x) for x in arr))
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def bench_read_both(
+    dynamodb_client,
+    table_boto: str,
+    table_orm: str,
+    num_tenants: int,
+    users_per_tenant: int,
+    convs_per_user: int,
+    start_iso: str,
+    end_iso: str,
+    iterations: int,
+    out_path: str,
+    plots_dir: str,
+) -> None:
+    import statistics
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    def sample_tenant() -> str:
+        return f"t{random.randint(1, num_tenants)}"
+
+    def sample_user() -> str:
+        return f"u{random.randint(1, users_per_tenant)}"
+
+    def sample_conv_for_user(user_id: str) -> str:
+        return f"{user_id}-c{random.randint(1, convs_per_user)}"
+
+    def run_read_ops(table_name: str) -> dict[str, list[int]]:
+        def run_and_collect(fn, iters: int) -> list:
+            vals = []
+            for _ in range(iters):
+                t0 = millis()
+                fn()
+                vals.append(millis() - t0)
+            return vals
+
+        def op_get_messages():
+            tenant = sample_tenant()
+            user = sample_user()
+            conv = sample_conv_for_user(user)
+            query_messages(dynamodb_client, table_name, tenant, conv, limit=None, scan_forward=True)
+
+        def op_get_last():
+            tenant = sample_tenant()
+            user = sample_user()
+            conv = sample_conv_for_user(user)
+            query_messages(dynamodb_client, table_name, tenant, conv, limit=10, scan_forward=False)
+
+        def op_get_paged():
+            tenant = sample_tenant()
+            user = sample_user()
+            conv = sample_conv_for_user(user)
+            query_messages(dynamodb_client, table_name, tenant, conv, limit=10, scan_forward=True)
+
+        def op_list_by_user():
+            tenant = sample_tenant()
+            user = sample_user()
+            list_conversations_by_user_with_timing(
+                dynamodb_client, table_name, tenant, user, start_iso, end_iso
+            )
+
+        def op_list_by_tenant():
+            tenant = sample_tenant()
+            list_conversations_by_tenant_with_timing(
+                dynamodb_client, table_name, tenant, start_iso, end_iso
+            )
+
+        def op_filter_conversations():
+            filter_conversations_with_timing(
+                dynamodb_client, table_name, tenant_id=sample_tenant(), status="open", archived=0, contains_title=None, limit=50
+            )
+
+        ops = {
+            "get_messages": op_get_messages,
+            "get_last": op_get_last,
+            "get_paged": op_get_paged,
+            "list_by_user": op_list_by_user,
+            "list_by_tenant": op_list_by_tenant,
+            "filter_conversations": op_filter_conversations,
+        }
+        return {name: run_and_collect(fn, iterations) for name, fn in ops.items()}
+
+    results_boto = run_read_ops(table_boto)
+    results_orm = run_read_ops(table_orm)
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    os.makedirs(plots_dir, exist_ok=True)
+
+    def statline(arr: list) -> tuple[int, float, float, int, int]:
+        p50 = statistics.median(arr)
+        avg = round(sum(arr) / len(arr), 2)
+        p95 = sorted(arr)[max(0, int(len(arr) * 0.95) - 1)]
+        return min(arr), p50, avg, p95, max(arr)
+
+    lines = []
+    lines.append("## Read Ops Benchmark (boto3 vs PynamoDB)\n")
+    lines.append("")
+    lines.append("| Operation | impl | min (ms) | p50 (ms) | avg (ms) | p95 (ms) | max (ms) |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
+    for op in results_boto.keys():
+        mn, p50, avg, p95, mx = statline(results_boto[op])
+        lines.append(f"| {op} | boto3 | {mn} | {p50} | {avg} | {p95} | {mx} |")
+        mn, p50, avg, p95, mx = statline(results_orm[op])
+        lines.append(f"| {op} | pynamodb | {mn} | {p50} | {avg} | {p95} | {mx} |")
+
+    # Overlay plots per op
+    for op in results_boto.keys():
+        plt.figure(figsize=(6, 3))
+        plt.plot(results_boto[op], marker='o', linestyle='-', color='tab:blue', label='boto3')
+        plt.plot(results_orm[op], marker='x', linestyle='--', color='tab:orange', label='pynamodb')
+        plt.title(f"{op} (ms)")
+        plt.xlabel("run")
+        plt.ylabel("ms")
+        plt.legend()
+        plot_path = os.path.join(plots_dir, f"both_{op}.png")
+        plt.tight_layout()
+        plt.savefig(plot_path)
+        plt.close()
+        lines.append(f"![]({plot_path})")
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+def clear_data(dynamodb_client, table_name: str, confirm: bool, progress_interval: int = 200) -> None:
+    if not confirm:
+        print("Refusing to clear data without --yes confirmation.", file=sys.stderr)
+        sys.exit(10)
+    print({"clearing_table": table_name})
+    paginator = dynamodb_client.get_paginator("scan")
+    deleted = 0
+    scanned = 0
+    for page in paginator.paginate(TableName=table_name, ProjectionExpression="PK, SK"):
+        items = page.get("Items", [])
+        scanned += len(items)
+        for it in items:
+            key = {"PK": it["PK"], "SK": it["SK"]}
+            dynamodb_client.delete_item(TableName=table_name, Key=key)
+            deleted += 1
+            if deleted % progress_interval == 0:
+                print({"deleted": deleted, "scanned": scanned})
+    print({"deleted_total": deleted, "scanned_total": scanned})
+
+
+def bench_insert_dataset(
+    dynamodb_client,
+    table_name: str,
+    num_tenants: int,
+    users_per_tenant: int,
+    convs_per_user: int,
+    messages_per_conv: int,
+    start_iso: str,
+    end_iso: str,
+    out_path: str,
+) -> None:
+    import statistics
+    from pynamo_models import ConversationItem
+
+    ConversationItem.Meta.table_name = table_name
+
+    def record(times: list, fn) -> None:
+        t0 = millis()
+        fn()
+        times.append(millis() - t0)
+
+    boto_meta_ms: list[int] = []
+    boto_msg_ms: list[int] = []
+    orm_meta_ms: list[int] = []
+    orm_msg_ms: list[int] = []
+
+    half = num_tenants // 2
+
+    # Boto3 half
+    for t_idx in range(1, half + 1):
+        tenant_id = f"t{t_idx}"
+        for u_idx in range(1, users_per_tenant + 1):
+            user_id = f"u{u_idx}"
+            for c_idx in range(1, convs_per_user + 1):
+                conv_id = f"{user_id}-c{c_idx}"
+                created_at = random_iso_between(start_iso, end_iso)
+                record(
+                    boto_meta_ms,
+                    lambda: insert_meta(
+                        dynamodb_client,
+                        table_name=table_name,
+                        tenant_id=tenant_id,
+                        conversation_id=conv_id,
+                        creator_user_id=user_id,
+                        title=f"Chat {tenant_id}-{user_id}-{conv_id}",
+                        status="open",
+                        archived=0,
+                        force=False,
+                        created_at_iso=created_at,
+                    ),
+                )
+                for m_idx in range(messages_per_conv):
+                    msg_time = random_iso_between(start_iso, end_iso)
+                    record(
+                        boto_msg_ms,
+                        lambda: insert_message(
+                            dynamodb_client,
+                            table_name=table_name,
+                            tenant_id=tenant_id,
+                            conversation_id=conv_id,
+                            author_user_id=user_id if m_idx % 2 == 0 else "ai",
+                            role="user" if m_idx % 2 == 0 else "assistant",
+                            content_text=f"Msg {m_idx}",
+                            created_at_iso=msg_time,
+                        ),
+                    )
+
+    # ORM half
+    for t_idx in range(half + 1, num_tenants + 1):
+        tenant_id = f"t{t_idx}"
+        for u_idx in range(1, users_per_tenant + 1):
+            user_id = f"u{u_idx}"
+            for c_idx in range(1, convs_per_user + 1):
+                conv_id = f"{user_id}-c{c_idx}"
+                created_at = random_iso_between(start_iso, end_iso)
+                meta_item = ConversationItem(
+                    PK=f"TENANT::{tenant_id}::CONV::{conv_id}",
+                    SK="META",
+                    tenant_id=tenant_id,
+                    conversation_id=conv_id,
+                    title=f"Chat {tenant_id}-{user_id}-{conv_id}",
+                    status="open",
+                    archived=0,
+                    created_at=created_at,
+                    modified_at=created_at,
+                    last_activity_ts=created_at,
+                    creator_user_id=user_id,
+                    GSI1PK=f"TENANT::{tenant_id}::USER::{user_id}",
+                    GSI1SK=f"{created_at}::CONV::{conv_id}",
+                    GSI2PK=f"TENANT::{tenant_id}",
+                    GSI2SK=f"{created_at}::CONV::{conv_id}::USER::{user_id}",
+                )
+                record(orm_meta_ms, lambda: meta_item.save())
+                for m_idx in range(messages_per_conv):
+                    msg_time = random_iso_between(start_iso, end_iso)
+                    msg = ConversationItem(
+                        PK=f"TENANT::{tenant_id}::CONV::{conv_id}",
+                        SK=f"MSG::{msg_time}::{uuid.uuid4().hex.upper()}",
+                        tenant_id=tenant_id,
+                        conversation_id=conv_id,
+                        message_id=str(m_idx),
+                        role="user" if m_idx % 2 == 0 else "assistant",
+                        author_user_id=user_id if m_idx % 2 == 0 else "ai",
+                        content=ConversationItem.ContentMap(text=f"Msg {m_idx}"),
+                        created_at=msg_time,
+                        archived=0,
+                    )
+                    record(orm_msg_ms, lambda: msg.save())
+
+    def stat(arr: list[int]) -> dict:
+        return {
+            "count": len(arr),
+            "min": min(arr) if arr else None,
+            "p50": statistics.median(arr) if arr else None,
+            "avg": round(sum(arr) / len(arr), 2) if arr else None,
+            "p95": sorted(arr)[max(0, int(len(arr) * 0.95) - 1)] if arr else None,
+            "max": max(arr) if arr else None,
+        }
+
+    lines = []
+    lines.append("## Insert Benchmark on Dataset (half boto3, half PynamoDB)\n")
+    lines.append("")
+    lines.append("### Boto3")
+    lines.append(f"- META inserts: {stat(boto_meta_ms)}")
+    lines.append(f"- MESSAGE inserts: {stat(boto_msg_ms)}")
+    lines.append("")
+    lines.append("### PynamoDB")
+    lines.append(f"- META inserts: {stat(orm_meta_ms)}")
+    lines.append(f"- MESSAGE inserts: {stat(orm_msg_ms)}")
+    lines.append("")
+    lines.append("### Raw (ms)")
+    lines.append(f"- boto3_meta: {', '.join(str(x) for x in boto_meta_ms)}")
+    lines.append(f"- boto3_msg: {', '.join(str(x) for x in boto_msg_ms)}")
+    lines.append(f"- orm_meta: {', '.join(str(x) for x in orm_meta_ms)}")
+    lines.append(f"- orm_msg: {', '.join(str(x) for x in orm_msg_ms)}")
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def add_gsis(dynamodb_client, table_name: str) -> None:
     """Add GSI1 and GSI2 sequentially with Include projection and wait for ACTIVE."""
     include_attrs_gsi1: List[str] = [
@@ -237,8 +719,9 @@ def insert_meta(
     status: str = "open",
     archived: int = 0,
     force: bool = False,
+    created_at_iso: Optional[str] = None,
 ) -> None:
-    created_at = iso_now()
+    created_at = created_at_iso or iso_now()
     item = {
         "PK": {"S": f"TENANT::{tenant_id}::CONV::{conversation_id}"},
         "SK": {"S": "META"},
@@ -383,9 +866,34 @@ def query_messages(
     return dynamodb_client.query(**params)
 
 
+def build_messages_query_params(
+    table_name: str,
+    tenant_id: str,
+    conv_id: str,
+    limit: Optional[int] = None,
+    scan_forward: bool = True,
+    exclusive_start_key: Optional[dict] = None,
+) -> dict:
+    pk = f"TENANT::{tenant_id}::CONV::{conv_id}"
+    key_cond = "PK = :pk AND begins_with(SK, :prefix)"
+    expr_vals = {":pk": {"S": pk}, ":prefix": {"S": "MSG::"}}
+    params = {
+        "TableName": table_name,
+        "KeyConditionExpression": key_cond,
+        "ExpressionAttributeValues": expr_vals,
+        "ScanIndexForward": scan_forward,
+    }
+    if limit is not None:
+        params["Limit"] = int(limit)
+    if exclusive_start_key is not None:
+        params["ExclusiveStartKey"] = exclusive_start_key
+    return params
+
+
 def get_messages_with_timing(dynamodb_client, table_name: str, tenant_id: str, conv_id: str, limit: Optional[int], scan_forward: bool) -> None:
+    params = build_messages_query_params(table_name, tenant_id, conv_id, limit=limit, scan_forward=scan_forward)
     start = millis()
-    resp = query_messages(dynamodb_client, table_name, tenant_id, conv_id, limit=limit, scan_forward=scan_forward)
+    resp = dynamodb_client.query(**params)
     ms = millis() - start
     items = resp.get("Items", [])
     print({"op": "get_messages", "count": len(items), "ms": ms})
@@ -393,8 +901,9 @@ def get_messages_with_timing(dynamodb_client, table_name: str, tenant_id: str, c
 
 def get_last_n_with_timing(dynamodb_client, table_name: str, tenant_id: str, conv_id: str, n: int) -> None:
     # newest first => ScanIndexForward=False
+    params = build_messages_query_params(table_name, tenant_id, conv_id, limit=n, scan_forward=False)
     start = millis()
-    resp = query_messages(dynamodb_client, table_name, tenant_id, conv_id, limit=n, scan_forward=False)
+    resp = dynamodb_client.query(**params)
     ms = millis() - start
     items = resp.get("Items", [])
     print({"op": "get_last_n", "count": len(items), "ms": ms})
@@ -409,12 +918,11 @@ def get_paged_with_timing(
     pages: int,
     scan_forward: bool,
 ) -> None:
-    start = millis()
+    ms_total = 0
     last_evaluated_key = None
     total = 0
     for _ in range(max(1, pages)):
-        resp = query_messages(
-            dynamodb_client,
+        params = build_messages_query_params(
             table_name,
             tenant_id,
             conv_id,
@@ -422,12 +930,14 @@ def get_paged_with_timing(
             scan_forward=scan_forward,
             exclusive_start_key=last_evaluated_key,
         )
+        start = millis()
+        resp = dynamodb_client.query(**params)
+        ms_total += millis() - start
         total += len(resp.get("Items", []))
         last_evaluated_key = resp.get("LastEvaluatedKey")
         if not last_evaluated_key:
             break
-    ms = millis() - start
-    print({"op": "get_paged", "pages": pages, "page_size": page_size, "returned": total, "ms": ms})
+    print({"op": "get_paged", "pages": pages, "page_size": page_size, "returned": total, "ms": ms_total})
 
 
 def list_conversations_by_user_with_timing(
@@ -438,7 +948,6 @@ def list_conversations_by_user_with_timing(
     start_iso: str,
     end_iso: str,
 ) -> None:
-    start = millis()
     gsi = "GSI1"
     pk = f"TENANT::{tenant_id}::USER::{user_id}"
     key_cond = "GSI1PK = :pk AND GSI1SK BETWEEN :start AND :end"
@@ -455,6 +964,7 @@ def list_conversations_by_user_with_timing(
         "ProjectionExpression": "PK, SK, title, #st, archived, created_at, last_activity_ts, conversation_id",
         "ExpressionAttributeNames": {"#st": "status"},
     }
+    start = millis()
     resp = dynamodb_client.query(**params)
     ms = millis() - start
     print({"op": "list_by_user", "count": len(resp.get("Items", [])), "ms": ms})
@@ -467,7 +977,6 @@ def list_conversations_by_tenant_with_timing(
     start_iso: str,
     end_iso: str,
 ) -> None:
-    start = millis()
     gsi = "GSI2"
     pk = f"TENANT::{tenant_id}"
     key_cond = "GSI2PK = :pk AND GSI2SK BETWEEN :start AND :end"
@@ -484,6 +993,7 @@ def list_conversations_by_tenant_with_timing(
         "ProjectionExpression": "PK, SK, title, #st, archived, created_at, last_activity_ts, conversation_id, creator_user_id",
         "ExpressionAttributeNames": {"#st": "status"},
     }
+    start = millis()
     resp = dynamodb_client.query(**params)
     ms = millis() - start
     print({"op": "list_by_tenant", "count": len(resp.get("Items", [])), "ms": ms})
@@ -500,7 +1010,6 @@ def filter_conversations_with_timing(
 ) -> None:
     # Note: This is a Scan with FilterExpression on base table META items (SK = 'META').
     # For production, prefer modeled query patterns or secondary indexes for heavy filters.
-    start = millis()
     filter_expr = "SK = :meta"
     expr_vals = {":meta": {"S": "META"}}
     if status is not None:
@@ -520,6 +1029,7 @@ def filter_conversations_with_timing(
         "ExpressionAttributeNames": {"#st": "status"},
         "Limit": limit,
     }
+    start = millis()
     resp = dynamodb_client.scan(**params)
     ms = millis() - start
     print({"op": "filter_conversations", "count": len(resp.get("Items", [])), "ms": ms})
@@ -629,6 +1139,58 @@ def main() -> None:
     p_fc.add_argument("--archived", type=int)
     p_fc.add_argument("--title-contains")
     p_fc.add_argument("--limit", type=int, default=50)
+
+    # seed-data (generate dataset)
+    p_seed = sub.add_parser("seed-data", help="Seed tenants/users/conversations/messages dataset")
+    p_seed.add_argument("--table", required=True)
+    p_seed.add_argument("--tenants", type=int, default=10)
+    p_seed.add_argument("--users-per-tenant", type=int, default=5)
+    p_seed.add_argument("--convs-per-user", type=int, default=10)
+    p_seed.add_argument("--messages-per-conv", type=int, default=10)
+    p_seed.add_argument("--start", default="2025-09-29T00:00:00.000Z")
+    p_seed.add_argument("--end", default="2025-09-30T00:00:00.000Z")
+    p_seed.add_argument("--title-prefix", default="Chat")
+
+    # clear-data (dangerous) - requires --yes to proceed
+    p_clear = sub.add_parser("clear-data", help="Delete ALL items from the specified table (DANGEROUS)")
+    p_clear.add_argument("--table", required=True)
+    p_clear.add_argument("--yes", action="store_true", help="Confirm deletion of ALL items in the table")
+    p_clear.add_argument("--progress", type=int, default=200, help="Print progress every N deletions")
+
+    # bench-read-dataset (20x per op across dataset) with plots
+    p_brd = sub.add_parser("bench-read-dataset", help="Run 20x per op across seeded dataset and write report with plots")
+    p_brd.add_argument("--table", required=True)
+    p_brd.add_argument("--tenants", type=int, default=10)
+    p_brd.add_argument("--users-per-tenant", type=int, default=5)
+    p_brd.add_argument("--convs-per-user", type=int, default=10)
+    p_brd.add_argument("--start", default="2025-09-29T00:00:00.000Z")
+    p_brd.add_argument("--end", default="2025-09-30T00:00:00.000Z")
+    p_brd.add_argument("--iterations", type=int, default=20)
+    p_brd.add_argument("--out", default="docs/perf_read_ops_dataset.md")
+    p_brd.add_argument("--plots-dir", default="docs/plots")
+
+    # bench-read-both (boto3 vs pynamodb side-by-side on separate tables)
+    p_both = sub.add_parser("bench-read-both", help="Run read ops 20x on two tables (boto3 vs pynamodb) and write combined report with overlay plots")
+    p_both.add_argument("--table-boto", required=True)
+    p_both.add_argument("--table-orm", required=True)
+    p_both.add_argument("--tenants", type=int, default=10)
+    p_both.add_argument("--users-per-tenant", type=int, default=5)
+    p_both.add_argument("--convs-per-user", type=int, default=1)
+    p_both.add_argument("--start", default="2025-09-29T00:00:00.000Z")
+    p_both.add_argument("--end", default="2025-09-30T00:00:00.000Z")
+    p_both.add_argument("--iterations", type=int, default=20)
+    p_both.add_argument("--out", default="docs/perf_read_ops_both.md")
+    p_both.add_argument("--plots-dir", default="docs/plots")
+    # bench-insert-dataset (seed exact dataset with timing; half boto3, half pynamodb)
+    p_bid = sub.add_parser("bench-insert-dataset", help="Insert dataset with boto3 (half tenants) and PynamoDB (half) and write report")
+    p_bid.add_argument("--table", required=True)
+    p_bid.add_argument("--tenants", type=int, default=10)
+    p_bid.add_argument("--users-per-tenant", type=int, default=5)
+    p_bid.add_argument("--convs-per-user", type=int, default=1)
+    p_bid.add_argument("--messages-per-conv", type=int, default=20)
+    p_bid.add_argument("--start", default="2025-09-29T00:00:00.000Z")
+    p_bid.add_argument("--end", default="2025-09-30T00:00:00.000Z")
+    p_bid.add_argument("--out", default="docs/perf_insert_ops_dataset.md")
 
     # bench-read (timed batch runs)
     p_br = sub.add_parser("bench-read", help="Run each read op 10x and write markdown report")
@@ -874,6 +1436,69 @@ def main() -> None:
         with open(args.out, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         print({"written": args.out})
+        return
+
+    if args.command == "seed-data":
+        seed_data(
+            dynamodb_client,
+            table_name=args.table,
+            num_tenants=args.tenants,
+            users_per_tenant=args.users_per_tenant,
+            convs_per_user=args.convs_per_user,
+            messages_per_conv=args.messages_per_conv,
+            start_iso=args.start,
+            end_iso=args.end,
+            title_prefix=args.title_prefix,
+        )
+        return
+
+    if args.command == "clear-data":
+        clear_data(dynamodb_client, table_name=args.table, confirm=args.yes, progress_interval=args.progress)
+        return
+
+    if args.command == "bench-read-dataset":
+        bench_read_dataset(
+            dynamodb_client,
+            table_name=args.table,
+            num_tenants=args.tenants,
+            users_per_tenant=args.users_per_tenant,
+            convs_per_user=args.convs_per_user,
+            start_iso=args.start,
+            end_iso=args.end,
+            iterations=args.iterations,
+            out_path=args.out,
+            plots_dir=args.plots_dir,
+        )
+        return
+
+    if args.command == "bench-insert-dataset":
+        bench_insert_dataset(
+            dynamodb_client,
+            table_name=args.table,
+            num_tenants=args.tenants,
+            users_per_tenant=args.users_per_tenant,
+            convs_per_user=args.convs_per_user,
+            messages_per_conv=args.messages_per_conv,
+            start_iso=args.start,
+            end_iso=args.end,
+            out_path=args.out,
+        )
+        return
+
+    if args.command == "bench-read-both":
+        bench_read_both(
+            dynamodb_client,
+            table_boto=args.table_boto,
+            table_orm=args.table_orm,
+            num_tenants=args.tenants,
+            users_per_tenant=args.users_per_tenant,
+            convs_per_user=args.convs_per_user,
+            start_iso=args.start,
+            end_iso=args.end,
+            iterations=args.iterations,
+            out_path=args.out,
+            plots_dir=args.plots_dir,
+        )
         return
 
     if args.command == "bootstrap":
