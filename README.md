@@ -9,8 +9,12 @@ This repo provides a minimal toolkit to create/seed a DynamoDB table and run per
 
 ## Quick Start on EC2
 ```bash
-# 1) Install basics (Amazon Linux 2023 shown)
-sudo dnf install -y git python3 python3-venv
+# 1) Install basics
+# Ubuntu (22.04/24.04):
+sudo apt update && sudo apt install -y git python3 python3-venv python3-pip
+
+# Amazon Linux 2023:
+# sudo dnf install -y git python3 python3-venv
 
 # 2) Clone and enter repo
 git clone https://github.com/your-org/dynamodb_tools.git
