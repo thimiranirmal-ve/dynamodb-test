@@ -207,6 +207,93 @@ def seed_data(
                     )
 
 
+def seed_random(
+    dynamodb_client,
+    table_name: str,
+    num_tenants: int,
+    users_per_tenant: int,
+    target_messages: int,
+    min_convs_per_user: int,
+    max_convs_per_user: int,
+    min_pairs_per_conv: int,
+    max_pairs_per_conv: int,
+    start_iso: str,
+    end_iso: str,
+    title_prefix: str,
+) -> None:
+    print({
+        "seed_random": {
+            "tenants": num_tenants,
+            "users_per_tenant": users_per_tenant,
+            "target_messages": target_messages,
+        }
+    })
+    total_messages = 0
+    for t_idx in range(1, num_tenants + 1):
+        tenant_id = f"t{t_idx}"
+        for u_idx in range(1, users_per_tenant + 1):
+            user_id = f"u{u_idx}"
+            if total_messages >= target_messages:
+                break
+            conv_count = random.randint(min_convs_per_user, max_convs_per_user)
+            for c_idx in range(1, conv_count + 1):
+                if total_messages >= target_messages:
+                    break
+                conv_id = f"{user_id}-c{c_idx}"
+                created_at = random_iso_between(start_iso, end_iso)
+                try:
+                    insert_meta(
+                        dynamodb_client,
+                        table_name=table_name,
+                        tenant_id=tenant_id,
+                        conversation_id=conv_id,
+                        creator_user_id=user_id,
+                        title=f"{title_prefix} {tenant_id}-{user_id}-{conv_id}",
+                        status="open",
+                        archived=0,
+                        force=False,
+                        created_at_iso=created_at,
+                    )
+                except ClientError as e:
+                    err = e.response.get("Error", {})
+                    if err.get("Code") != "ConditionalCheckFailedException":
+                        raise
+                pairs = random.randint(min_pairs_per_conv, max_pairs_per_conv)
+                for p in range(pairs):
+                    if total_messages >= target_messages:
+                        break
+                    # user message
+                    msg_time_u = random_iso_between(start_iso, end_iso)
+                    insert_message(
+                        dynamodb_client,
+                        table_name=table_name,
+                        tenant_id=tenant_id,
+                        conversation_id=conv_id,
+                        author_user_id=user_id,
+                        role="user",
+                        content_text=f"u:{p}",
+                        created_at_iso=msg_time_u,
+                    )
+                    total_messages += 1
+                    if total_messages >= target_messages:
+                        break
+                    # assistant reply
+                    msg_time_a = random_iso_between(start_iso, end_iso)
+                    insert_message(
+                        dynamodb_client,
+                        table_name=table_name,
+                        tenant_id=tenant_id,
+                        conversation_id=conv_id,
+                        author_user_id="ai",
+                        role="assistant",
+                        content_text=f"a:{p}",
+                        created_at_iso=msg_time_a,
+                    )
+                    total_messages += 1
+        if total_messages >= target_messages:
+            break
+    print({"seeded_messages": total_messages})
+
 def bench_read_dataset(
     dynamodb_client,
     table_name: str,
@@ -1151,6 +1238,19 @@ def main() -> None:
     p_seed.add_argument("--end", default="2025-09-30T00:00:00.000Z")
     p_seed.add_argument("--title-prefix", default="Chat")
 
+    # seed-random (generate random conversations and message pairs up to a target message count)
+    p_seedr = sub.add_parser("seed-random", help="Seed random conversations/messages until target messages reached")
+    p_seedr.add_argument("--table", required=True)
+    p_seedr.add_argument("--tenants", type=int, default=10)
+    p_seedr.add_argument("--users-per-tenant", type=int, default=40)
+    p_seedr.add_argument("--target-messages", type=int, default=50000, help="Total messages to create (user+assistant count)")
+    p_seedr.add_argument("--min-convs-per-user", type=int, default=1)
+    p_seedr.add_argument("--max-convs-per-user", type=int, default=5)
+    p_seedr.add_argument("--min-pairs-per-conv", type=int, default=3, help="Each pair is 2 messages")
+    p_seedr.add_argument("--max-pairs-per-conv", type=int, default=12)
+    p_seedr.add_argument("--start", default="2025-09-29T00:00:00.000Z")
+    p_seedr.add_argument("--end", default="2025-09-30T00:00:00.000Z")
+    p_seedr.add_argument("--title-prefix", default="Chat")
     # clear-data (dangerous) - requires --yes to proceed
     p_clear = sub.add_parser("clear-data", help="Delete ALL items from the specified table (DANGEROUS)")
     p_clear.add_argument("--table", required=True)
@@ -1446,6 +1546,23 @@ def main() -> None:
             users_per_tenant=args.users_per_tenant,
             convs_per_user=args.convs_per_user,
             messages_per_conv=args.messages_per_conv,
+            start_iso=args.start,
+            end_iso=args.end,
+            title_prefix=args.title_prefix,
+        )
+        return
+
+    if args.command == "seed-random":
+        seed_random(
+            dynamodb_client,
+            table_name=args.table,
+            num_tenants=args.tenants,
+            users_per_tenant=args.users_per_tenant,
+            target_messages=args.target_messages,
+            min_convs_per_user=args.min_convs_per_user,
+            max_convs_per_user=args.max_convs_per_user,
+            min_pairs_per_conv=args.min_pairs_per_conv,
+            max_pairs_per_conv=args.max_pairs_per_conv,
             start_iso=args.start,
             end_iso=args.end,
             title_prefix=args.title_prefix,

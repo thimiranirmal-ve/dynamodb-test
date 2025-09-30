@@ -35,3 +35,7 @@ htmlcov/
 # Notebooks and caches
 .ipynb_checkpoints/
 .cache/
+
+key.txt
+
+runs
